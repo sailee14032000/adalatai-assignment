@@ -1,0 +1,93 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: orchestrator
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d orchestrator"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+  mock-ml:
+    build: .
+    command: uvicorn mock_ml.main:app --host 0.0.0.0 --port 8001
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+    ports:
+      - "8001:8001"
+
+  api:
+    build: .
+    environment: &app-environment
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/orchestrator
+      ML_BASE_URL: http://mock-ml:8001
+      UPLOAD_DIR: /data/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      mock-ml:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+    ports:
+      - "8000:8000"
+    volumes:
+      - uploads:/data/uploads
+
+  worker:
+    build: .
+    command: python -m app.worker
+    environment: *app-environment
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - uploads:/data/uploads
+
+  upload-failure-api:
+    build: .
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8002
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/orchestrator
+      ML_BASE_URL: http://mock-ml:8001
+      UPLOAD_DIR: /dev/full
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health')"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+    profiles: ["test"]
+
+  tests:
+    build: .
+    command: pytest -q
+    environment:
+      API_BASE_URL: http://api:8000
+      UPLOAD_FAILURE_API_BASE_URL: http://upload-failure-api:8002
+      MOCK_ML_BASE_URL: http://mock-ml:8001
+    depends_on:
+      api:
+        condition: service_healthy
+      worker:
+        condition: service_started
+      upload-failure-api:
+        condition: service_healthy
+    profiles: ["test"]
+
+volumes:
+  postgres-data:
+  uploads:
